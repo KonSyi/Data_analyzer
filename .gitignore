@@ -1,0 +1,29 @@
+# Сырые экспериментальные данные — слишком велики для GitHub
+Data/
+
+# Кэш сигналов/спектров/базы и сохранённые расчёты — генерируются заново
+cache/
+Results/
+
+# Локальные настройки с абсолютными путями
+settings.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Логи и временные файлы
+*.log
+*.tmp
+
+# Редакторы и ОС
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
