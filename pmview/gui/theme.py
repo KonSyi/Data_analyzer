@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pyqtgraph as pg
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
 from PySide6.QtWidgets import QApplication
 
 _FONT_FAMILY: str | None = None
+_CHECK_ICON = (Path(__file__).resolve().parent / "assets" / "check.svg").as_posix()
 
 
 def resolve_font_family() -> str:
@@ -59,6 +62,19 @@ QPushButton#primary:hover { background: #1d4ed8; }
 QPushButton#primary:disabled { background: #93c5fd; border-color: #93c5fd; color: #eff6ff; }
 QPushButton#danger { color: #b91c1c; border-color: #fecaca; }
 QPushButton#danger:hover { background: #fef2f2; }
+QCheckBox { spacing: 6px; }
+QCheckBox::indicator {
+    width: 14px; height: 14px;
+    border: 1px solid #64748b; border-radius: 3px; background: #ffffff;
+}
+QCheckBox::indicator:hover { border-color: #2563eb; }
+QCheckBox::indicator:checked {
+    background: #2563eb; border-color: #2563eb;
+    image: url("@CHECK@");
+}
+QCheckBox::indicator:checked:hover { background: #1d4ed8; border-color: #1d4ed8; }
+QCheckBox::indicator:disabled { border-color: #cbd5e1; background: #f1f5f9; }
+QCheckBox::indicator:checked:disabled { background: #93c5fd; border-color: #93c5fd; }
 QToolBar { background: #ffffff; border-bottom: 1px solid #e2e8f0; spacing: 5px; padding: 5px; }
 QToolBar QToolButton { padding: 5px 9px; border-radius: 5px; }
 QToolBar QToolButton:hover { background: #f1f5f9; }
@@ -145,6 +161,19 @@ QPushButton#primary:hover { background: #1d4ed8; }
 QPushButton#primary:disabled { background: #1e3a8a; border-color: #1e3a8a; color: #93c5fd; }
 QPushButton#danger { color: #fca5a5; border-color: #7f1d1d; }
 QPushButton#danger:hover { background: #450a0a; }
+QCheckBox { spacing: 6px; }
+QCheckBox::indicator {
+    width: 14px; height: 14px;
+    border: 1px solid #64748b; border-radius: 3px; background: #0f172a;
+}
+QCheckBox::indicator:hover { border-color: #60a5fa; }
+QCheckBox::indicator:checked {
+    background: #2563eb; border-color: #2563eb;
+    image: url("@CHECK@");
+}
+QCheckBox::indicator:checked:hover { background: #1d4ed8; border-color: #1d4ed8; }
+QCheckBox::indicator:disabled { border-color: #334155; background: #111827; }
+QCheckBox::indicator:checked:disabled { background: #1e3a8a; border-color: #1e3a8a; }
 QToolBar { background: #0f172a; border-bottom: 1px solid #1e293b; spacing: 5px; padding: 5px; }
 QToolBar QToolButton { padding: 5px 9px; border-radius: 5px; color: #e2e8f0; }
 QToolBar QToolButton:hover { background: #1e293b; }
@@ -247,7 +276,8 @@ def apply_theme(app: QApplication, dark: bool) -> None:
     else:
         app.setPalette(app.style().standardPalette())
     qss = DARK_QSS if dark else LIGHT_QSS
-    app.setStyleSheet(qss.replace('"Segoe UI"', f'"{family}"'))
+    qss = qss.replace("@CHECK@", _CHECK_ICON).replace('"Segoe UI"', f'"{family}"')
+    app.setStyleSheet(qss)
     pg.setConfigOption("background", "#0f172a" if dark else "w")
     pg.setConfigOption("foreground", "#cbd5e1" if dark else "#0f172a")
 
