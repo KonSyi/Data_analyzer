@@ -25,6 +25,8 @@ from .errors import check_stop
 CACHE_VERSION = 3
 PREVIEW_VERSION = 2
 TEXT_SUFFIXES = {".csv", ".txt", ".dat", ".tsv"}
+#: столько секунд пустой файл считается «ещё создаётся», позже — битым
+EMPTY_FILE_GRACE_S = 30.0
 
 Progress = Callable[[float, str], None] | None
 Stop = Callable[[], bool] | None
@@ -51,6 +53,9 @@ class RecordInfo:
     source_mtime: float = 0.0
     header: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    #: файл обнаружен в момент записи (размер менялся во время опроса) —
+    #: пакетные расчёты такие записи пропускают до следующего обновления
+    writing: bool = False
 
     @property
     def file(self) -> Path:
@@ -179,13 +184,28 @@ def probe(path: Path, cache_dir: Path) -> RecordInfo:
         return RecordInfo(path=str(path), stem=stem, channel=channel, shot=shot,
                           suffix=suffix, error=f"нет доступа: {exc}")
     header = scan_header(path) if suffix in TEXT_SUFFIXES else {"data_start": 0}
+    # Файл, который ещё пишется, нельзя ни кэшировать, ни считать: его
+    # заголовок может оказаться без данных, а хвост — обрезанным.
+    empty = size == 0
+    writing = empty
+    try:
+        size_after, mtime_after = _file_stat(path)
+    except OSError:
+        size_after, mtime_after = size, mtime
+    if (size_after, mtime_after) != (size, mtime):
+        writing = True
+        size, mtime = size_after, mtime_after
     npy, js = cache_paths(path, cache_dir)
     info = RecordInfo(path=str(path), stem=stem, channel=channel, shot=shot,
                       suffix=suffix, source_size=size, source_mtime=mtime,
                       trigger=header.get("trigger"),
+                      writing=writing,
                       header={k: v for k, v in header.items() if k in
                               ("instrument", "segments", "delimiter", "ncols", "data_start")},
                       cache_npy=str(npy), cache_json=str(js))
+    if empty and time.time() - mtime > EMPTY_FILE_GRACE_S:
+        info.error = "пустой файл (0 байт)"
+        info.writing = False
     meta = _read_meta(js)
     if meta and _meta_matches(meta, path, npy):
         info.fs = float(meta["fs"])
@@ -336,6 +356,12 @@ def prepare(path: Path, fs_hint: float | None, cache_dir: Path,
     info = probe(path, cache_dir)
     if info.cached and not force:
         return info
+    if info.writing:
+        raise ValueError("файл ещё дописывается — обновите список и повторите позже")
+    try:
+        size_before, mtime_before = _file_stat(path)
+    except OSError as exc:
+        raise ValueError(f"файл недоступен: {exc}") from exc
     if progress:
         progress(0.01, f"Подготовка {path.name} …")
     header = scan_header(path) if path.suffix.lower() in TEXT_SUFFIXES else {"data_start": 0}
@@ -347,6 +373,14 @@ def prepare(path: Path, fs_hint: float | None, cache_dir: Path,
         x, fs, t0, complex_input = _read_wav(path)
     else:
         raise ValueError(f"формат {path.suffix} не поддерживается")
+    # Если файл дописывался во время чтения (осциллограф продолжает запись),
+    # полученные данные обрезаны — такой кэш сохранять нельзя.
+    try:
+        size_after, mtime_after = _file_stat(path)
+    except OSError as exc:
+        raise ValueError(f"файл исчез во время чтения: {exc}") from exc
+    if (size_after, mtime_after) != (size_before, mtime_before):
+        raise ValueError("файл ещё дописывается — обновите список и повторите позже")
     check_stop(stop)
     if x.size < 16:
         raise ValueError("слишком короткая запись")
@@ -452,12 +486,25 @@ def _preview_dict(d) -> dict[str, Any]:
     }
 
 
-def scan_folder(data_dir: Path, cache_dir: Path) -> list[RecordInfo]:
+def scan_folder(data_dir: Path, cache_dir: Path,
+                progress: Progress = None, stop: Stop = None) -> list[RecordInfo]:
     data_dir = Path(data_dir)
     if not data_dir.exists():
         return []
+    paths: list[Path] = []
+    try:
+        for path in data_dir.rglob("*"):
+            check_stop(stop)  # большой каталог можно прервать на полпути
+            paths.append(path)
+    except OSError:
+        pass
+    paths.sort()
+    total = max(1, len(paths))
     records: list[RecordInfo] = []
-    for path in sorted(data_dir.rglob("*")):
+    for i, path in enumerate(paths):
+        check_stop(stop)
+        if progress and i and i % 25 == 0:
+            progress(0.05 + 0.9 * i / total, f"Просмотр папки: {i} из {len(paths)}…")
         if not path.is_file() or path.suffix.lower() not in config.SUPPORTED_SUFFIXES:
             continue
         if any(part.startswith(".") for part in path.relative_to(data_dir).parts):
@@ -473,4 +520,6 @@ def scan_folder(data_dir: Path, cache_dir: Path) -> list[RecordInfo]:
                                       shot=shot_from_name(path.stem),
                                       suffix=path.suffix.lower(), error=str(exc)))
     records.sort(key=lambda r: (r.shot.lower(), r.channel or r.stem.lower(), r.stem.lower()))
+    if progress:
+        progress(1.0, f"Найдено записей: {len(records)}")
     return records

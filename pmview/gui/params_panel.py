@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QLabel, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from .. import config, rawdata
+from .. import batch, config, rawdata
 
 
 def _short_date(value: str | None) -> str:
@@ -50,6 +50,7 @@ def _hbox(*widgets: QWidget) -> QWidget:
 class ParamsPanel(QWidget):
     demodRequested = Signal()
     demodAllRequested = Signal()
+    demodNewRequested = Signal()
     densityRequested = Signal()
     pairChanged = Signal(str, str)
     refWindowChanged = Signal(float, float)
@@ -147,7 +148,21 @@ class ParamsPanel(QWidget):
         self.btn_demod.clicked.connect(self.demodRequested)
         self.btn_demod_all = QPushButton("Все записи")
         self.btn_demod_all.clicked.connect(self.demodAllRequested)
+        self.btn_demod_new = QPushButton("Только новые")
+        self.btn_demod_new.setToolTip(
+            "Рассчитать записи, для которых ещё нет сохранённого расчёта фазы")
+        self.btn_demod_new.clicked.connect(self.demodNewRequested)
         form.addRow(self.btn_demod, self.btn_demod_all)
+        form.addRow(self.btn_demod_new)
+
+        self.workers_spin = QSpinBox()
+        self.workers_spin.setRange(1, batch.max_workers())
+        self.workers_spin.setValue(batch.auto_workers())
+        self.workers_spin.setToolTip(
+            "Сколько записей считать одновременно (в отдельных процессах).\n"
+            "1 — последовательно. Число автоматически ограничивается свободной памятью."
+        )
+        form.addRow("Процессов:", self.workers_spin)
         root.addWidget(demod_box)
 
         dens_box = QGroupBox("Плотность (два цвета)")
@@ -514,6 +529,15 @@ class ParamsPanel(QWidget):
         self.crop_start.setValue(start_s * 1e3)
         self.crop_end.setValue(end_s * 1e3)
 
+    # ---------- пакет ----------
+    def batch_workers(self) -> int:
+        """Сколько процессов запросил пользователь."""
+        return int(self.workers_spin.value())
+
+    def set_batch_workers(self, workers: int) -> None:
+        maximum = int(self.workers_spin.maximum())
+        self.workers_spin.setValue(max(1, min(int(workers), maximum)))
+
     # ---------- параметры ----------
     def demod_params(self) -> config.DemodParams:
         manual = self.fc_mode.currentData() == "manual"
@@ -589,7 +613,8 @@ class ParamsPanel(QWidget):
                        self.order_spin, self.oversample_spin, self.crop_all,
                        self.crop_start, self.crop_end, self.crop_btn,
                        self.detrend_check, self.invert_check,
-                       self.btn_demod, self.btn_demod_all,
+                       self.btn_demod, self.btn_demod_all, self.btn_demod_new,
+                       self.workers_spin,
                        self.combo_a, self.combo_b, self.lambda_a, self.lambda_b,
                        self.ref_mode, self.ref_start, self.ref_end, self.ref_btn,
                        self.smooth_spin, self.sign_a, self.sign_b,

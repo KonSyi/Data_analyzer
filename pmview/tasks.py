@@ -2,23 +2,38 @@
 
 Каждый сценарий сам сохраняет результат в Results/ и добавляет карточку в
 индекс, поэтому прерванный пакетный расчёт не теряет уже готовые файлы.
+
+Пакетные сценарии (``prepare_all``, ``demod_many``) при ``workers > 1``
+считают записи в нескольких процессах: один процесс — одна запись. Сбой
+дочернего процесса не роняет программу, а превращается в ошибку по записи;
+отмена передаётся детям через общий Event из :mod:`pmview.batch`.
 """
 
 from __future__ import annotations
 
 import json
+import traceback
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 
-from . import config, demod, density, plotting, rawdata, store
+from . import batch, config, demod, density, rawdata, store
 from .errors import Cancelled, check_stop
 
 Progress = Callable[[float, str], None] | None
 Stop = Callable[[], bool] | None
 
+#: Во сколько раз пик памяти при разборе текстовой записи больше файла
+#: (текст в pandas + float32-массив + фильтры). Оценка намеренно с запасом.
+TEXT_PEAK_FACTOR = 2.5
+PEAK_BASE_BYTES = 300 * 1024 * 1024
+CACHE_PEAK_BYTES = 420 * 1024 * 1024
 
+
+# ---------------------------------------------------------------------------
+# Вспомогательное
+# ---------------------------------------------------------------------------
 def _sub_progress(progress: Progress, lo: float, hi: float, prefix: str = "") -> Callable:
     if progress is None:
         return lambda frac, msg: None
@@ -30,6 +45,59 @@ def _sub_progress(progress: Progress, lo: float, hi: float, prefix: str = "") ->
     return cb
 
 
+def _ready_records(records: list[rawdata.RecordInfo]
+                   ) -> tuple[list[rawdata.RecordInfo], list[tuple[str, str]]]:
+    """Отделить записи, которые нельзя считать прямо сейчас."""
+    ready: list[rawdata.RecordInfo] = []
+    errors: list[tuple[str, str]] = []
+    for info in records:
+        if info.error:
+            errors.append((info.path, info.error))
+        elif info.writing:
+            errors.append((info.path, "файл ещё дописывается — повторите позже"))
+        else:
+            ready.append(info)
+    return ready, errors
+
+
+def _peak_bytes(records: list[rawdata.RecordInfo]) -> float:
+    """Оценка пиковой памяти на один процесс (по худшей записи)."""
+    text_sizes = [r.source_size for r in records if r.source_size and not r.cached]
+    if not text_sizes:
+        return CACHE_PEAK_BYTES
+    return max(text_sizes) * TEXT_PEAK_FACTOR + PEAK_BASE_BYTES
+
+
+def plan_workers(records: list[rawdata.RecordInfo], requested: int) -> int:
+    """Сколько процессов реально можно запустить для этих записей."""
+    ready = [r for r in records if not r.error and not r.writing]
+    if len(ready) < 2:
+        return 1
+    return batch.safe_workers(requested, _peak_bytes(ready))
+
+
+def select_new_records(records: list[rawdata.RecordInfo],
+                       store_: store.ResultsStore) -> list[rawdata.RecordInfo]:
+    """Записи, для которых ещё нет сохранённого фазового расчёта."""
+    processed = store_.processed_sources(kind="demod")
+    fresh: list[rawdata.RecordInfo] = []
+    for info in records:
+        if info.error or info.writing:
+            continue
+        if store.norm_source(info.path) not in processed:
+            fresh.append(info)
+    return fresh
+
+
+def scan_records(data_dir: Path, cache_dir: Path,
+                 progress: Progress = None, stop: Stop = None) -> list[rawdata.RecordInfo]:
+    """Прочитать папку данных (выполняется в фоновом потоке, не в GUI)."""
+    return rawdata.scan_folder(data_dir, cache_dir, progress=progress, stop=stop)
+
+
+# ---------------------------------------------------------------------------
+# Подготовка кэша
+# ---------------------------------------------------------------------------
 def prepare_and_preview(path: Path, fs_hint: float | None, cache_dir: Path,
                         progress: Progress = None, stop: Stop = None):
     info = rawdata.prepare(path, fs_hint, cache_dir,
@@ -41,13 +109,53 @@ def prepare_and_preview(path: Path, fs_hint: float | None, cache_dir: Path,
     return info, preview
 
 
+def _prepare_worker(item) -> dict[str, Any]:
+    """Одна запись в дочернем процессе: прочитать и построить кэш."""
+    path, fs_hint, cache_dir = item
+    try:
+        info, _preview = prepare_and_preview(
+            Path(path), fs_hint, Path(cache_dir), stop=batch.worker_stop())
+        return {"ok": True, "record": info.to_dict()}
+    except Cancelled:
+        return {"cancelled": True}
+    except Exception:  # noqa: BLE001 — traceback показываем пользователю
+        return {"error": traceback.format_exc()}
+
+
 def prepare_all(records: list[rawdata.RecordInfo], cache_dir: Path,
                 fs_hint: float | None, progress: Progress = None,
-                stop: Stop = None) -> dict[str, Any]:
-    total = max(1, len(records))
-    done: list[rawdata.RecordInfo] = []
-    errors: list[tuple[str, str]] = []
-    for i, info in enumerate(records):
+                stop: Stop = None, workers: int = 1) -> dict[str, Any]:
+    ready, errors = _ready_records(records)
+    total = len(ready)
+    if total == 0:
+        return {"records": [], "errors": errors}
+
+    used = plan_workers(ready, workers)
+    if used > 1:
+        outcome = batch.run_tasks(
+            _prepare_worker,
+            [(r.path, fs_hint, str(cache_dir)) for r in ready],
+            used, progress=progress, stop=stop,
+            labels=[r.stem for r in ready],
+        )
+        done: list[rawdata.RecordInfo] = []
+        for info, result in zip(ready, outcome.results):
+            if result.cancelled:
+                continue
+            if result.error is not None:
+                errors.append((info.path, result.error))
+                continue
+            try:
+                done.append(rawdata.RecordInfo.from_dict(result.value["record"]))
+            except Exception:  # noqa: BLE001
+                errors.append((info.path, traceback.format_exc()))
+        if outcome.cancelled:
+            raise Cancelled()
+        progress and progress(1.0, f"Кэш готов: {len(done)} записей")
+        return {"records": done, "errors": errors}
+
+    done = []
+    for i, info in enumerate(ready):
         check_stop(stop)
         try:
             new_info, _ = prepare_and_preview(
@@ -63,6 +171,9 @@ def prepare_all(records: list[rawdata.RecordInfo], cache_dir: Path,
     return {"records": done, "errors": errors}
 
 
+# ---------------------------------------------------------------------------
+# Демодуляция
+# ---------------------------------------------------------------------------
 def _phase_data(result: demod.PhaseResult, meta: dict[str, Any]) -> dict[str, Any]:
     return {
         "t": result.t,
@@ -78,7 +189,9 @@ def _phase_data(result: demod.PhaseResult, meta: dict[str, Any]) -> dict[str, An
 
 
 def _save_phase(info: rawdata.RecordInfo, result: demod.PhaseResult,
-                store_: store.ResultsStore) -> dict[str, Any]:
+                store_: store.ResultsStore, add_index: bool = True) -> dict[str, Any]:
+    from . import plotting
+
     meta = demod.phase_meta(result)
     data = _phase_data(result, meta)
     channels = [result.channel] if result.channel else []
@@ -118,7 +231,8 @@ def _save_phase(info: rawdata.RecordInfo, result: demod.PhaseResult,
             "order": int(result.params.order),
         }
         entry = writer.finish(summary=result.metrics, resolved=resolved)
-        store_.add(entry)
+        if add_index:
+            store_.add(entry)
         return entry
     except BaseException:
         writer.abort()
@@ -128,7 +242,7 @@ def _save_phase(info: rawdata.RecordInfo, result: demod.PhaseResult,
 def demod_one(info: rawdata.RecordInfo, params: config.DemodParams,
               cache_dir: Path, store_: store.ResultsStore,
               progress: Progress = None, stop: Stop = None,
-              save: bool = True) -> dict[str, Any]:
+              save: bool = True, add_index: bool = True) -> dict[str, Any]:
     params.validate()
     if not info.cached or not info.cache_npy or not Path(info.cache_npy).exists():
         progress and progress(0.0, f"Подготовка {info.file.name} …")
@@ -157,19 +271,76 @@ def demod_one(info: rawdata.RecordInfo, params: config.DemodParams,
     entry = None
     if save:
         progress and progress(0.96, "Сохранение результата …")
-        entry = _save_phase(info, result, store_)
+        entry = _save_phase(info, result, store_, add_index=add_index)
     progress and progress(1.0, "Готово")
     return {"entry": entry, "result": result, "data": data,
             "baseband": baseband, "preview_fc": fc}
 
 
+def _demod_worker(item) -> dict[str, Any]:
+    """Одна запись в дочернем процессе: демодуляция и сохранение файлов."""
+    info, params, cache_dir, results_dir = item
+    try:
+        outcome = demod_one(
+            info, params, Path(cache_dir), store.ResultsStore(Path(results_dir)),
+            save=True, add_index=False, stop=batch.worker_stop())
+        return {"ok": True, "entry": outcome["entry"]}
+    except Cancelled:
+        return {"cancelled": True}
+    except Exception:  # noqa: BLE001 — traceback показываем пользователю
+        return {"error": traceback.format_exc()}
+
+
 def demod_many(records: list[rawdata.RecordInfo], params: config.DemodParams,
                cache_dir: Path, store_: store.ResultsStore,
-               progress: Progress = None, stop: Stop = None) -> dict[str, Any]:
-    total = max(1, len(records))
-    outcomes: list[dict[str, Any]] = []
-    errors: list[tuple[str, str]] = []
-    for i, info in enumerate(records):
+               progress: Progress = None, stop: Stop = None,
+               workers: int = 1) -> dict[str, Any]:
+    ready, errors = _ready_records(records)
+    total = len(ready)
+    if total == 0:
+        return {"outcomes": [], "errors": errors}
+
+    used = plan_workers(ready, workers)
+    if used > 1:
+
+        def add_entry(result: batch.ItemResult) -> None:
+            """Карточка пишется в индекс сразу, ещё до конца всего пакета."""
+            if result.error is not None or result.cancelled or not result.value:
+                return
+            entry = (result.value or {}).get("entry")
+            if entry is None:
+                return
+            try:
+                store_.add(entry)
+            except Exception:  # noqa: BLE001 — файлы уже сохранены, потеряем только карточку
+                result.error = traceback.format_exc()
+
+        outcome = batch.run_tasks(
+            _demod_worker,
+            [(r, params, str(cache_dir), str(store_.root)) for r in ready],
+            used, progress=progress, stop=stop,
+            labels=[r.stem for r in ready],
+            on_result=add_entry,
+        )
+        outcomes: list[dict[str, Any]] = []
+        for info, result in zip(ready, outcome.results):
+            if result.cancelled:
+                continue
+            if result.error is not None:
+                errors.append((info.path, result.error))
+                continue
+            entry = (result.value or {}).get("entry")
+            if entry is None:
+                errors.append((info.path, "пустой результат расчёта"))
+                continue
+            outcomes.append({"entry": entry})
+        if outcome.cancelled:
+            raise Cancelled()
+        progress and progress(1.0, f"Пакет завершён: {len(outcomes)} расчётов")
+        return {"outcomes": outcomes, "errors": errors}
+
+    outcomes = []
+    for i, info in enumerate(ready):
         check_stop(stop)
         try:
             outcome = demod_one(
@@ -177,7 +348,7 @@ def demod_many(records: list[rawdata.RecordInfo], params: config.DemodParams,
                 progress=_sub_progress(progress, i / total, (i + 1) / total,
                                        prefix=f"[{i + 1}/{total}] {info.stem}: "),
                 stop=stop)
-            outcomes.append(outcome)
+            outcomes.append({"entry": outcome["entry"]})
         except Cancelled:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -186,9 +357,14 @@ def demod_many(records: list[rawdata.RecordInfo], params: config.DemodParams,
     return {"outcomes": outcomes, "errors": errors}
 
 
+# ---------------------------------------------------------------------------
+# Двухцветная плотность
+# ---------------------------------------------------------------------------
 def density_from_entries(entry1: dict[str, Any], entry2: dict[str, Any],
                          params: config.DensityParams, store_: store.ResultsStore,
                          progress: Progress = None, stop: Stop = None) -> dict[str, Any]:
+    from . import plotting
+
     params.validate()
     progress and progress(0.1, "Загрузка фаз …")
     d1 = store_.load_phase(entry1)

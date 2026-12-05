@@ -2,8 +2,10 @@
 
 Примеры:
     python run_pipeline.py prepare
-    python run_pipeline.py demod                     # все записи, 10 кГц
-    python run_pipeline.py demod --band 5 --low 5 --all
+    python run_pipeline.py prepare --jobs 8      # 8 процессов
+    python run_pipeline.py demod                 # все записи, 10 кГц
+    python run_pipeline.py demod --only-new      # только ещё не посчитанные
+    python run_pipeline.py demod --band 5 --low 5
     python run_pipeline.py density --channels C1 C3
     python run_pipeline.py density --a 20261204_134702_C1 --b 20261204_133147_C3
     python run_pipeline.py list
@@ -15,7 +17,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from pmview import config, rawdata, store, tasks
+from pmview import batch, config, rawdata, store, tasks
 
 
 def _utf8_console() -> None:
@@ -39,14 +41,25 @@ def _paths(args) -> tuple[Path, Path, Path]:
     return Path(args.data_dir), Path(args.cache_dir), Path(args.results_dir)
 
 
+def _requested_workers(args) -> int:
+    return int(args.jobs) if getattr(args, "jobs", 0) else batch.auto_workers()
+
+
+def _report_workers(records, args) -> int:
+    workers = tasks.plan_workers(records, _requested_workers(args))
+    print(f"  записей: {len(records)}, процессов: {workers}")
+    return workers
+
+
 def cmd_prepare(args) -> int:
     data_dir, cache_dir, _ = _paths(args)
     records = [r for r in rawdata.scan_folder(data_dir, cache_dir) if not r.error]
     if not records:
         print(f"В {data_dir} нет записей")
         return 1
+    workers = _report_workers(records, args)
     result = tasks.prepare_all(records, cache_dir, None,
-                               progress=_progress("prepare: "))
+                               progress=_progress("prepare: "), workers=workers)
     print(f"Готово: {len(result['records'])}; ошибок: {len(result['errors'])}")
     for path, error in result["errors"]:
         print(f"  {path}: {error}")
@@ -81,20 +94,28 @@ def cmd_demod(args) -> int:
     if args.files:
         wanted = {Path(p).stem for p in args.files}
         records = [r for r in records if r.stem in wanted]
+    if args.only_new:
+        records = tasks.select_new_records(records, st)
+        if not records:
+            print("Новых записей нет — для всех уже есть сохранённый расчёт фазы")
+            return 0
     if not records:
         print("Нет записей для расчёта")
         return 1
     params = _demod_params(args)
+    workers = _report_workers(records, args)
     print(f"Демодуляция {len(records)} записей: полоса {params.band / 1e3:g} кГц, "
           f"низ {params.low:g} Гц, f0 "
           f"{'авто' if params.fc_mode == 'auto' else f'{params.fc / 1e6:.6f} МГц'}")
     result = tasks.demod_many(records, params, cache_dir, st,
-                              progress=_progress("demod: "))
+                              progress=_progress("demod: "), workers=workers)
     for outcome in result["outcomes"]:
         entry = outcome["entry"]
-        print(f"  {entry['id']}: f0={entry['resolved']['fc'] / 1e6:.6f} МГц, "
-              f"{entry['resolved']['n']} отсч., СКО "
-              f"{outcome['result'].metrics.get('phase_std', 0):.4g} рад")
+        summary = entry.get("summary") or {}
+        resolved = entry.get("resolved") or {}
+        print(f"  {entry['id']}: f0={float(resolved.get('fc', 0)) / 1e6:.6f} МГц, "
+              f"{int(resolved.get('n', 0))} отсч., СКО "
+              f"{float(summary.get('phase_std', 0)):.4g} рад")
     for path, error in result["errors"]:
         print(f"  ОШИБКА {Path(path).name}: {error}")
     return 0 if not result["errors"] else 1
@@ -201,12 +222,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data-dir", default=str(config.DATA_DIR))
     p.add_argument("--cache-dir", default=str(config.CACHE_DIR))
     p.add_argument("--results-dir", default=str(config.RESULTS_DIR))
+    p.add_argument("--jobs", type=int, default=0, metavar="N",
+                   help="число процессов пакетного расчёта (0 — автоматически)")
     sub = p.add_subparsers(dest="command", required=True)
+    # --jobs можно ставить и до, и после подкоманды
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--jobs", type=int, default=argparse.SUPPRESS, metavar="N",
+                        help="число процессов пакетного расчёта (0 — автоматически)")
 
-    sp = sub.add_parser("prepare", help="прочитать все записи и создать кэш")
+    sp = sub.add_parser("prepare", parents=[common],
+                        help="прочитать все записи и создать кэш")
     sp.set_defaults(func=cmd_prepare)
 
-    sp = sub.add_parser("demod", help="демодуляция (фаза)")
+    sp = sub.add_parser("demod", parents=[common], help="демодуляция (фаза)")
     sp.add_argument("files", nargs="*", help="имена записей (по умолчанию все)")
     sp.add_argument("--band", type=float, default=10.0, help="полоса, кГц")
     sp.add_argument("--low", type=float, default=10.0, help="нижняя граница, Гц")
@@ -219,6 +247,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="окно анализа, мс")
     sp.add_argument("--invert", action="store_true", help="инвертировать фазу")
     sp.add_argument("--no-detrend", action="store_true", help="не убирать тренд")
+    sp.add_argument("--only-new", action="store_true",
+                    help="считать только записи без сохранённого расчёта фазы")
     sp.set_defaults(func=cmd_demod)
 
     sp = sub.add_parser("density", help="двухцветная плотность")

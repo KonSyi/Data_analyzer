@@ -17,7 +17,7 @@ README_PATH = ROOT_DIR / "README.md"
 
 APP_NAME = "PMViewer"
 APP_TITLE = "PMViewer — просмотр и обработка сигналов с фазовой модуляцией"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # Соответствие каналов и длин волн зондирования (можно менять в интерфейсе).
 CHANNEL_WAVELENGTHS_NM: dict[str, float] = {
@@ -138,6 +138,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "window_state": None,
     "splitter_sizes": None,
     "legacy_imported": False,
+    # число процессов пакетного расчёта (None — выбрать автоматически)
+    "workers": None,
 }
 
 

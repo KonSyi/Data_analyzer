@@ -42,11 +42,11 @@ def wait_idle(window: MainWindow, timeout: float = 120.0) -> bool:
     start = time.time()
     while time.time() - start < timeout:
         app.processEvents()
-        if window.worker is None:
+        if window.worker is None and getattr(window, "scan_worker", None) is None:
             for _ in range(10):
                 app.processEvents()
                 time.sleep(0.01)
-            if window.worker is None:
+            if window.worker is None and getattr(window, "scan_worker", None) is None:
                 return True
         time.sleep(0.02)
     return False

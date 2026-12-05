@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import html
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QByteArray, QTimer, Qt, QUrl
+from PySide6.QtCore import (
+    QByteArray, QFileSystemWatcher, QTimer, Qt, QUrl,
+)
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QDockWidget, QFileDialog, QLabel, QMainWindow, QMessageBox,
@@ -16,7 +19,7 @@ from PySide6.QtWidgets import (
     QToolBar, QVBoxLayout, QWidget,
 )
 
-from .. import config, rawdata, store, tasks
+from .. import batch, config, rawdata, store, tasks
 from . import density_view, phase_view, results_view, signal_view, theme
 from .data_panel import DataPanel
 from .params_panel import ParamsPanel
@@ -38,12 +41,31 @@ class MainWindow(QMainWindow):
         self.current_preview: dict[str, Any] | None = None
         self.current_x = None
         self.worker: Worker | None = None
+        self.scan_worker: Worker | None = None
+        self._pending_scan = False
+        self._initial_select = False
         self._job_on_done: Callable[[Any], None] | None = None
         self._job_failed = False
         self._phase_entry_id: str | None = None
         self._density_entry_id: str | None = None
         self._syncing_ref = False
         self._busy = False
+
+        # Появление новых файлов в папке данных: изменение каталога запускает
+        # фоновое сканирование, не блокируя интерфейс.
+        self._scan_timer = QTimer(self)
+        self._scan_timer.setSingleShot(True)
+        self._scan_timer.setInterval(1500)
+        self._scan_timer.timeout.connect(self._request_scan)
+        self._watcher: QFileSystemWatcher | None = None
+        # Пока в папке есть только что изменённые/дописывающиеся файлы,
+        # повторяем сканирование: на Windows события об append ненадёжны.
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.setInterval(3000)
+        self._settle_timer.timeout.connect(self._request_scan)
+        self._settle_attempts = 0
+        self._settle_limit = 25
 
         self.setWindowTitle(config.APP_TITLE)
         self.resize(1520, 960)
@@ -54,6 +76,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._make_actions()
         self._restore_settings()
+        self._setup_watcher()
         self.log(f"{config.APP_NAME} {config.APP_VERSION}: данные {self.data_dir}")
         self._refresh_results(initial=True)
         self._scan_data(initial=True)
@@ -117,6 +140,7 @@ class MainWindow(QMainWindow):
         self.data_panel.openFolderRequested.connect(self.open_path)
         self.params_panel.demodRequested.connect(self.run_demod)
         self.params_panel.demodAllRequested.connect(self.run_demod_all)
+        self.params_panel.demodNewRequested.connect(self.run_demod_new)
         self.params_panel.densityRequested.connect(self.run_density)
         self.params_panel.pairChanged.connect(self.on_pair_changed)
         self.params_panel.refWindowChanged.connect(self.on_ref_changed)
@@ -161,6 +185,9 @@ class MainWindow(QMainWindow):
         self.act_demod_all = self._action("Демодуляция всех", self.run_demod_all,
                                           "Shift+F6", None,
                                           "Рассчитать фазу всех записей")
+        self.act_demod_new = self._action("Демодуляция только новых", self.run_demod_new,
+                                          None, None,
+                                          "Рассчитать фазу записей, для которых ещё нет результата")
         self.act_density = self._action("Плотность", self.run_density, "F7",
                                         QStyle.StandardPixmap.SP_ComputerIcon,
                                         "Двухцветная интерферометрия по выбранной паре")
@@ -202,6 +229,7 @@ class MainWindow(QMainWindow):
         calc_menu = menubar.addMenu("Расчёт")
         calc_menu.addAction(self.act_demod)
         calc_menu.addAction(self.act_demod_all)
+        calc_menu.addAction(self.act_demod_new)
         calc_menu.addAction(self.act_density)
         calc_menu.addSeparator()
         calc_menu.addAction(self.act_stop)
@@ -225,6 +253,7 @@ class MainWindow(QMainWindow):
         toolbar.addSeparator()
         toolbar.addAction(self.act_demod)
         toolbar.addAction(self.act_demod_all)
+        toolbar.addAction(self.act_demod_new)
         toolbar.addAction(self.act_density)
         toolbar.addSeparator()
         toolbar.addAction(self.act_stop)
@@ -235,23 +264,179 @@ class MainWindow(QMainWindow):
 
     # ==================== данные ====================
     def _scan_data(self, initial: bool = False) -> None:
-        if self.worker is not None:
+        """Перечитать папку данных в фоне, не блокируя интерфейс."""
+        if initial:
+            self._initial_select = True
+        self._request_scan()
+
+    def _request_scan(self) -> None:
+        if self.scan_worker is not None:
+            self._pending_scan = True
             return
-        previous = self.current_info.path if self.current_info else self.settings.get("last_record")
-        self.records = rawdata.scan_folder(self.data_dir, self.cache_dir)
-        self.log(f"Найдено записей: {len(self.records)} в {self.data_dir}")
-        if not self.records:
+        self._start_scan()
+
+    def _start_scan(self) -> None:
+        worker = Worker(tasks.scan_records, self.data_dir, self.cache_dir)
+        self.scan_worker = worker
+        worker.progress.connect(self._on_scan_progress)
+        worker.finished_ok.connect(self._on_scan_done)
+        worker.failed.connect(self._on_scan_failed)
+        worker.finished.connect(self._on_scan_finished)
+        worker.start()
+
+    def _on_scan_progress(self, _percent: int, message: str) -> None:
+        # не перебиваем сообщения основного расчёта, если он идёт
+        if self.worker is None:
+            self.status_label.setText(message)
+
+    def _on_scan_done(self, records: list[rawdata.RecordInfo]) -> None:
+        old_paths = {str(Path(r.path)) for r in self.records}
+        known_paths = {str(Path(r.path)) for r in records}
+        appeared = [r for r in records if str(Path(r.path)) not in old_paths]
+        # Рост файла между двумя сканами — он ещё пишется, даже если probe
+        # не успел поймать изменение размера за время чтения заголовка.
+        old_stats = {str(Path(r.path)): (r.source_size, r.source_mtime)
+                     for r in self.records}
+        for info in records:
+            if info.error:
+                continue
+            prev = old_stats.get(str(Path(info.path)))
+            if prev is not None and \
+                    (info.source_size, info.source_mtime) != prev:
+                info.writing = True
+        writing = [r for r in records if r.writing]
+        initial = self._initial_select
+        self.records = list(records)
+        self._update_watch_paths()
+        if self.current_info is not None and \
+                str(Path(self.current_info.path)) not in known_paths:
+            self.current_info = None
+            self.current_x = None
+            self.current_preview = None
+        if not records:
             self.data_panel.set_records([], None)
             self.signal_view.clear()
             self.status_label.setText("В папке данных нет записей")
+            self.log(f"В {self.data_dir} нет записей", "warn")
+            self._settle_attempts = 0
+            self._settle_timer.stop()
             return
-        self.data_panel.set_records(self.records, current_path=previous)
+        current = self.current_info.path if self.current_info else self.settings.get("last_record")
+        self.data_panel.set_records(records, current_path=current)
+        if initial:
+            self.log(f"Найдено записей: {len(records)} в {self.data_dir}")
+        elif appeared:
+            names = ", ".join(r.stem for r in appeared[:6])
+            if len(appeared) > 6:
+                names += f" и ещё {len(appeared) - 6}"
+            self.log(f"Появились новые записи ({len(appeared)}): {names}. "
+                     "Кнопка «Только новые» рассчитает их.", "ok")
+            self.status_label.setText(
+                f"Новых записей: {len(appeared)} — нажмите «Только новые»")
+        if writing:
+            self.log(f"Файлов ещё дописывается: {len(writing)} — "
+                     "они будут пропущены до завершения", "warn")
+        # Свежие/дописывающиеся файлы досканируем, пока они не устоятся:
+        # так запись автоматически становится доступной без ручного F5.
+        settling = bool(writing) or any(
+            not r.cached and not r.error
+            and time.time() - r.source_mtime < 30.0
+            for r in records)
+        if settling and self._settle_attempts < self._settle_limit:
+            self._settle_attempts += 1
+            self._settle_timer.start()
+        else:
+            self._settle_attempts = 0
+
+    def _on_scan_failed(self, tb: str) -> None:
+        self._initial_select = False
+        self.log(f"Не удалось прочитать папку данных:\n{tb[-1200:]}", "error")
+        self.status_label.setText("Ошибка чтения папки данных")
+
+    def _on_scan_finished(self) -> None:
+        worker = self.scan_worker
+        self.scan_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if self._pending_scan:
+            self._pending_scan = False
+            self._request_scan()
+            return
+        if self._initial_select:
+            self._initial_select = False
+            # не перебиваем последнюю открытую запись из настроек
+            if self.current_info is None and not self.settings.get("last_record"):
+                QTimer.singleShot(0, self.data_panel.select_first)
+
+    # ---------- слежение за папкой ----------
+    def _setup_watcher(self) -> None:
+        self._watcher = QFileSystemWatcher(self)
+        self._watcher.directoryChanged.connect(self._on_watched_change)
+        self._watcher.fileChanged.connect(self._on_watched_change)
+        self._update_watch_paths()
+
+    def _watch_dirs(self) -> list[str]:
+        paths: list[str] = []
+        try:
+            if not self.data_dir.is_dir():
+                return paths
+            paths.append(str(self.data_dir))
+            for child in sorted(self.data_dir.iterdir())[:256]:
+                try:
+                    if child.is_dir() and not child.name.startswith("."):
+                        paths.append(str(child))
+                except OSError:
+                    continue
+        except OSError:
+            return paths
+        return paths
+
+    def _watch_files(self) -> list[str]:
+        # На Windows directoryChanged не приходит при дописывании файла, а
+        # fileChanged — приходит. Поэтому пишущиеся записи тоже под наблюдением,
+        # иначе файл навсегда остался бы «ещё пишется» до ручного F5.
+        files: list[str] = []
+        for info in self.records:
+            if info.writing:
+                files.append(str(Path(info.path)))
+                if len(files) >= 128:
+                    break
+        return files
+
+    def _update_watch_paths(self) -> None:
+        if self._watcher is None:
+            return
+        wanted_dirs = self._watch_dirs()
+        wanted_files = self._watch_files()
+        current_dirs = self._watcher.directories()
+        current_files = self._watcher.files()
+        remove = [p for p in current_dirs if p not in wanted_dirs]
+        add = [p for p in wanted_dirs if p not in current_dirs]
+        if remove:
+            self._watcher.removePaths(remove)
+        if add:
+            self._watcher.addPaths(add)
+        remove = [p for p in current_files if p not in wanted_files]
+        add = [p for p in wanted_files if p not in current_files]
+        if remove:
+            self._watcher.removePaths(remove)
+        if add:
+            self._watcher.addPaths(add)
+
+    def _on_watched_change(self, _path: str) -> None:
+        # Дебаунс: осциллограф пишет файл кусками, обновляемся не чаще 1.5 с.
+        self._scan_timer.start()
 
     def on_record_selected(self, info: rawdata.RecordInfo) -> None:
         if self.worker is not None or info is None:
             return
         if info.error:
             QMessageBox.warning(self, "Ошибка файла", info.error)
+            return
+        if info.writing:
+            self.status_label.setText(
+                f"{info.file.name}: файл ещё дописывается — дождитесь завершения")
+            self.log(f"{info.file.name}: файл ещё дописывается, пропускаю", "warn")
             return
         if (self.current_info is not None and
                 str(Path(self.current_info.path)) == str(Path(info.path)) and
@@ -292,11 +477,11 @@ class MainWindow(QMainWindow):
 
     # ==================== расчёты ====================
     def _start_job(self, fn, *args, on_done: Callable[[Any], None],
-                   busy_text: str) -> None:
+                   busy_text: str, **kwargs) -> None:
         if self.worker is not None:
             QMessageBox.information(self, "Подождите", "Другой расчёт ещё выполняется.")
             return
-        worker = Worker(fn, *args)
+        worker = Worker(fn, *args, **kwargs)
         self.worker = worker
         self._job_on_done = on_done
         self._job_failed = False
@@ -340,6 +525,9 @@ class MainWindow(QMainWindow):
         self._job_on_done = None
         self.log("Расчёт остановлен пользователем", "warn")
         self.status_label.setText("Остановлено")
+        # часть пакета могла успеть сохраниться — обновим галерею и кэш-метки
+        self._refresh_results()
+        QTimer.singleShot(150, self._scan_data)
 
     def _on_job_finished(self) -> None:
         worker = self.worker
@@ -357,7 +545,8 @@ class MainWindow(QMainWindow):
         self.data_panel.set_enabled(not busy)
         self.params_panel.set_enabled(not busy)
         for act in (self.act_open, self.act_refresh, self.act_prepare,
-                    self.act_demod, self.act_demod_all, self.act_density):
+                    self.act_demod, self.act_demod_all, self.act_demod_new,
+                    self.act_density):
             act.setEnabled(not busy)
         self.act_stop.setEnabled(busy)
         self.progress.setVisible(busy)
@@ -414,6 +603,22 @@ class MainWindow(QMainWindow):
         self.log(f"Фаза: {entry['id']} · f0={float(data.get('fc') or 0) / 1e6:.6f} МГц · "
                  f"{len(data.get('t', []))} отсчётов")
 
+    def _batch_workers(self, records: list[rawdata.RecordInfo]) -> int:
+        """Сколько процессов реально пойдёт в пакет (ядра + свободная память)."""
+        return tasks.plan_workers(records, self.params_panel.batch_workers())
+
+    def _start_demod_batch(self, records: list[rawdata.RecordInfo], params) -> None:
+        if not records:
+            return
+        workers = self._batch_workers(records)
+        suffix = f" · до {workers} процессов" if workers > 1 else ""
+        self._start_job(
+            tasks.demod_many, records, params, self.cache_dir, self.store,
+            workers=workers,
+            on_done=self._on_demod_many_done,
+            busy_text=f"Демодуляция {len(records)} записей{suffix}…",
+        )
+
     def run_demod_all(self) -> None:
         if self.worker is not None:
             return
@@ -426,17 +631,41 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "Параметры", str(exc))
             return
-        self._start_job(
-            tasks.demod_many, records, params, self.cache_dir, self.store,
-            on_done=self._on_demod_many_done,
-            busy_text=f"Демодуляция {len(records)} записей…",
-        )
+        self._start_demod_batch(records, params)
+
+    def run_demod_new(self) -> None:
+        """Рассчитать только записи, для которых ещё нет сохранённой фазы."""
+        if self.worker is not None:
+            return
+        records = [r for r in self.records if not r.error]
+        if not records:
+            QMessageBox.information(self, "Нет записей", "В папке данных нет записей.")
+            return
+        fresh = tasks.select_new_records(records, self.store)
+        if not fresh:
+            QMessageBox.information(
+                self, "Новых записей нет",
+                "Для всех записей в папке уже есть сохранённый расчёт фазы.")
+            self.status_label.setText("Новых записей нет — всё уже рассчитано")
+            return
+        try:
+            params = self.params_panel.demod_params()
+        except ValueError as exc:
+            QMessageBox.warning(self, "Параметры", str(exc))
+            return
+        self.log(f"Новых записей для расчёта: {len(fresh)}")
+        self._start_demod_batch(fresh, params)
+
+    @staticmethod
+    def _short_error(text: str) -> str:
+        lines = [line.strip() for line in str(text).strip().splitlines() if line.strip()]
+        return lines[-1][:300] if lines else "неизвестная ошибка"
 
     def _on_demod_many_done(self, result: dict[str, Any]) -> None:
         outcomes = result.get("outcomes") or []
         errors = result.get("errors") or []
+        chosen = None
         if outcomes:
-            chosen = None
             if self.current_info is not None:
                 chosen = next((o for o in outcomes
                                if str(o["entry"].get("source", "")) ==
@@ -446,13 +675,20 @@ class MainWindow(QMainWindow):
                                    if (o["entry"].get("channel") or "") ==
                                    (self.current_info.channel or "")), None)
             chosen = chosen or outcomes[-1]
-            self._phase_entry_id = chosen["entry"]["id"]
-            self.phase_view.set_result(chosen["data"], chosen["entry"])
-            self._refresh_compare_runs()
-            self.tabs.setCurrentWidget(self.phase_view)
-        self._refresh_results(select_id=outcomes[-1]["entry"]["id"] if outcomes else None)
-        if outcomes:
-            last = outcomes[-1]["entry"]
+            entry = chosen["entry"]
+            self._phase_entry_id = entry["id"]
+            try:
+                data = self.store.load_phase(entry)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"Не удалось открыть {entry['id']}: {exc}", "warn")
+            else:
+                self.phase_view.set_result(data, entry)
+                self.params_panel.update_carrier(float(data.get("fc") or 0.0))
+                self._refresh_compare_runs()
+                self.tabs.setCurrentWidget(self.phase_view)
+        self._refresh_results(select_id=chosen["entry"]["id"] if chosen else None)
+        if chosen is not None:
+            last = chosen["entry"]
             self.params_panel.select_run_for_channel(last.get("channel"), last["id"])
         msg = f"Готово: {len(outcomes)} расчётов"
         if errors:
@@ -460,7 +696,8 @@ class MainWindow(QMainWindow):
         self.status_label.setText(msg)
         self.log(msg, "ok" if not errors else "warn")
         if errors:
-            text = "\n".join(f"{Path(p).name}: {e}" for p, e in errors[:12])
+            text = "\n".join(f"{Path(p).name}: {self._short_error(e)}"
+                             for p, e in errors[:12])
             QMessageBox.warning(self, "Часть записей не обработана", text)
         # после пакета обновить пометки кэша в списке записей
         QTimer.singleShot(150, self._scan_data)
@@ -512,10 +749,13 @@ class MainWindow(QMainWindow):
         records = [r for r in self.records if not r.error]
         if not records:
             return
+        workers = self._batch_workers(records)
+        suffix = f" · до {workers} процессов" if workers > 1 else ""
         self._start_job(
             tasks.prepare_all, records, self.cache_dir, None,
+            workers=workers,
             on_done=self._on_prepare_all_done,
-            busy_text=f"Подготовка {len(records)} записей…",
+            busy_text=f"Подготовка {len(records)} записей{suffix}…",
         )
 
     def _on_prepare_all_done(self, result: dict[str, Any]) -> None:
@@ -749,6 +989,11 @@ class MainWindow(QMainWindow):
         self.resizeDocks([self.log_dock], [110], Qt.Orientation.Vertical)
         self.params_panel.set_params(self.settings.get("demod") or {},
                                      self.settings.get("density") or {})
+        try:
+            preferred = int(self.settings.get("workers") or batch.auto_workers())
+        except (TypeError, ValueError):
+            preferred = batch.auto_workers()
+        self.params_panel.set_batch_workers(preferred)
         dark = self.settings.get("theme") == "dark"
         self._apply_theme(dark)
         log_visible = bool(self.settings.get("log_visible", True))
@@ -774,6 +1019,7 @@ class MainWindow(QMainWindow):
             "last_record": self.current_info.path if self.current_info else None,
             "demod": demod,
             "density": density,
+            "workers": self.params_panel.batch_workers(),
             "geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
             "window_state": bytes(self.saveState().toBase64()).decode("ascii"),
             "log_visible": self.log_dock.isVisible(),
@@ -803,10 +1049,14 @@ class MainWindow(QMainWindow):
         self.current_info = None
         self.current_x = None
         self.current_preview = None
+        self.records = []
+        self.data_panel.set_records([], None)
+        self.signal_view.clear()
         self.settings["legacy_imported"] = False
         self.log(f"Папка данных: {self.data_dir}")
-        self._scan_data()
+        self._update_watch_paths()
         self._refresh_results(initial=True)
+        self._scan_data(initial=True)
 
     def open_path(self, path: str) -> None:
         target = Path(path)
@@ -857,6 +1107,8 @@ class MainWindow(QMainWindow):
             pass
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._scan_timer.stop()
+        self._settle_timer.stop()
         if self.worker is not None:
             answer = QMessageBox.question(
                 self, "Расчёт выполняется",
@@ -867,8 +1119,25 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.worker.stop()
-            if not self.worker.wait(15000):
-                self.worker.terminate()
-                self.worker.wait(1000)
+            if not self.worker.wait(30000):
+                # Дочерние процессы могли застрять в чтении/расчёте, которое
+                # нельзя прервать кооперативно; жёсткий terminate потока опасен,
+                # поэтому сначала завершаем процессы пула.
+                killed = batch.terminate_active()
+                self.log(f"Расчёт не остановился за 30 с: прервано процессов — {killed}",
+                         "warn")
+                if not self.worker.wait(5000):
+                    self.worker.terminate()
+                    self.worker.wait(1000)
+        if self.scan_worker is not None:
+            self.scan_worker.stop()
+            if not self.scan_worker.wait(10000):
+                # сканирование только читает файлы — прерываем без потерь
+                self.scan_worker.terminate()
+                self.scan_worker.wait(1000)
+        if self._watcher is not None:
+            self._watcher.removePaths(self._watcher.directories() + self._watcher.files())
+            self._watcher.deleteLater()
+            self._watcher = None
         self._save_settings()
         event.accept()

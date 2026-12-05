@@ -40,6 +40,17 @@ def _abs(path: str | None) -> Path | None:
     return p if p.is_absolute() else config.ROOT_DIR / p
 
 
+def norm_source(value: str | Path) -> str:
+    """Нормализованный путь источника для сравнения записей и результатов."""
+    try:
+        path = Path(str(value))
+        if not path.is_absolute():
+            path = config.ROOT_DIR / path
+        return os.path.normcase(str(path.resolve()))
+    except (OSError, ValueError):
+        return os.path.normcase(str(value))
+
+
 def _iso(ts: float | None = None) -> str:
     return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds") if ts else \
         datetime.now().astimezone().isoformat(timespec="seconds")
@@ -95,7 +106,11 @@ class RunWriter:
 
     def save_figure(self, fig, filename: str) -> Path:
         path = self.run_dir / filename
-        fig.savefig(path, dpi=170, facecolor="white")
+        try:
+            fig.savefig(path, dpi=170, facecolor="white")
+        finally:
+            # явно освобождаем память: в пакете фигур может быть много
+            fig.clear()
         self.entry["files"][self._file_key(path.suffix)] = path.name
         thumb = self.run_dir / "thumb.png"
         if _make_thumbnail(path, thumb):
@@ -195,6 +210,21 @@ class ResultsStore:
                 return run
         return None
 
+    def processed_sources(self, kind: str | None = "demod") -> set[str]:
+        """Источники, для которых уже есть сохранённый расчёт (норм. пути).
+
+        Используется кнопкой «Только новые», чтобы не считать заново записи,
+        которые уже обработаны.
+        """
+        sources: set[str] = set()
+        for run in self.load():
+            if kind is not None and run.get("kind") != kind:
+                continue
+            source = run.get("source")
+            if source:
+                sources.add(norm_source(str(source)))
+        return sources
+
     # ---------- новый расчёт ----------
     def begin_run(self, kind: str, label: str, params: dict[str, Any],
                   source: str, channels: list[str], shot: str,
@@ -205,14 +235,21 @@ class ResultsStore:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         safe = re.sub(r"[^\w.-]+", "_", label, flags=re.UNICODE).strip("._") or kind
         run_id = f"{stamp}_{safe}"
+        # В параллельном пакете несколько процессов могут начать расчёт с
+        # одинаковой меткой в одну секунду. Каталог создаётся атомарно, поэтому
+        # занятое имя надёжно определяется через FileExistsError, а не через
+        # проверку «существует ли» (между проверкой и mkdir — гонка).
         candidate = run_id
         n = 2
-        while (self.root / candidate).exists() or self.get(candidate):
-            candidate = f"{run_id}_{n}"
-            n += 1
+        while True:
+            try:
+                run_dir = self.root / candidate
+                run_dir.mkdir(parents=True, exist_ok=False)
+                break
+            except FileExistsError:
+                candidate = f"{run_id}_{n}"
+                n += 1
         run_id = candidate
-        run_dir = self.root / run_id
-        run_dir.mkdir(parents=True, exist_ok=False)
         entry: dict[str, Any] = {
             "version": 1,
             "id": run_id,

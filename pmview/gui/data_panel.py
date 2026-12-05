@@ -93,16 +93,25 @@ class DataPanel(QWidget):
                 parent.setFlags(parent.flags() & ~Qt.ItemFlag.ItemIsSelectable)
                 groups[group_key] = parent
             channel = info.channel or info.stem
-            cached = "✓" if info.cached else "—"
+            if info.cached:
+                cached = "✓"
+            elif info.writing:
+                cached = "…"
+            else:
+                cached = "—"
             child = QTreeWidgetItem([channel, _fmt_fc(info.fc), cached])
             # в колонке f₀ показываем несущую из кэша превью, если она уже известна
             if info.error:
                 child.setToolTip(0, f"{info.path}\nошибка: {info.error}")
                 child.setForeground(0, QColor("#b91c1c"))
+            elif info.writing:
+                child.setToolTip(0, f"{info.path}\nфайл ещё дописывается — "
+                                    "дождитесь завершения записи")
             else:
                 child.setToolTip(0, info.path)
             child.setData(0, Qt.ItemDataRole.UserRole, info)
-            child.setForeground(2, QColor("#059669") if info.cached else QColor("#94a3b8"))
+            color = "#059669" if info.cached else ("#d97706" if info.writing else "#94a3b8")
+            child.setForeground(2, QColor(color))
             parent.addChild(child)
             self._by_path[str(Path(info.path))] = child
         self.tree.blockSignals(False)
@@ -110,21 +119,36 @@ class DataPanel(QWidget):
             item = self.tree.topLevelItem(i)
             item.setExpanded(True if not expanded else item.text(0) in expanded)
         cached_n = sum(1 for r in records if r.cached)
-        self.summary.setText(
-            f"Записей: {len(records)}, в кэше: {cached_n}. "
-            f"Выберите запись, чтобы посмотреть сигнал и спектр."
-        )
+        writing_n = sum(1 for r in records if r.writing)
+        summary = f"Записей: {len(records)}, в кэше: {cached_n}."
+        if writing_n:
+            summary += f" Ещё пишутся: {writing_n}."
+        summary += " Выберите запись, чтобы посмотреть сигнал и спектр."
+        self.summary.setText(summary)
         if current_path:
             self.select_record(current_path)
         if self.tree.currentItem() is None and records:
             self._select_first()
 
     def _select_first(self) -> None:
+        fallback: QTreeWidgetItem | None = None
         for i in range(self.tree.topLevelItemCount()):
             parent = self.tree.topLevelItem(i)
-            if parent.childCount():
-                self.tree.setCurrentItem(parent.child(0))
-                return
+            for j in range(parent.childCount()):
+                child = parent.child(j)
+                if fallback is None:
+                    fallback = child
+                info = child.data(0, Qt.ItemDataRole.UserRole)
+                if isinstance(info, rawdata.RecordInfo) and \
+                        not info.error and not info.writing:
+                    self.tree.setCurrentItem(child)
+                    return
+        if fallback is not None:
+            self.tree.setCurrentItem(fallback)
+
+    def select_first(self) -> None:
+        """Выбрать первую запись (например, после первичного сканирования)."""
+        self._select_first()
 
     def select_record(self, path: str) -> None:
         key = str(Path(path))
@@ -138,8 +162,14 @@ class DataPanel(QWidget):
         if item is None:
             return
         item.setText(1, _fmt_fc(info.fc))
-        item.setText(2, "✓" if info.cached else "—")
-        item.setForeground(2, QColor("#059669") if info.cached else QColor("#94a3b8"))
+        if info.cached:
+            item.setText(2, "✓")
+        elif info.writing:
+            item.setText(2, "…")
+        else:
+            item.setText(2, "—")
+        color = "#059669" if info.cached else ("#d97706" if info.writing else "#94a3b8")
+        item.setForeground(2, QColor(color))
         item.setData(0, Qt.ItemDataRole.UserRole, info)
 
     def set_enabled(self, enabled: bool) -> None:
