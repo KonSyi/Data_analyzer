@@ -17,7 +17,11 @@ README_PATH = ROOT_DIR / "README.md"
 
 APP_NAME = "PMViewer"
 APP_TITLE = "PMViewer — просмотр и обработка сигналов с фазовой модуляцией"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
+# Версия раскладки правой панели. При её изменении сохранённый window_state
+# сбрасывается, иначе старые размеры доков могут накладывать панели друг на
+# друга после добавления/удаления элементов интерфейса.
+LAYOUT_VERSION = 2
 
 # Соответствие каналов и длин волн зондирования (можно менять в интерфейсе).
 CHANNEL_WAVELENGTHS_NM: dict[str, float] = {
@@ -140,6 +144,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "geometry": None,
     "window_state": None,
     "splitter_sizes": None,
+    # 0 — сохранённой раскладки ещё нет (или она от старой версии)
+    "layout_version": 0,
     "legacy_imported": False,
     # число процессов пакетного расчёта (None — выбрать автоматически)
     "workers": None,

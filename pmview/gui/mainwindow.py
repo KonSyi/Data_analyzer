@@ -109,7 +109,7 @@ class MainWindow(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setWidget(self.params_panel)
         self.right_dock.setWidget(scroll)
-        self.right_dock.setMinimumWidth(390)
+        self.right_dock.setMinimumWidth(440)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.right_dock)
 
         self.log_view = QPlainTextEdit()
@@ -971,7 +971,20 @@ class MainWindow(QMainWindow):
         self.act_theme.blockSignals(False)
         self._toggle_theme(dark)
 
+    def _params_dock_width(self) -> int:
+        """Ширина правой панели, при которой форма не обрезается."""
+        hint = int(self.params_panel.minimumSizeHint().width())
+        return max(460, hint + 30)
+
     def _restore_settings(self) -> None:
+        layout_reset = self.settings.get("layout_version") != config.LAYOUT_VERSION
+        if layout_reset:
+            # Раскладка правой панели менялась (добавлены новые элементы).
+            # Старый window_state может сжать док до нерабочей ширины или
+            # наложить панели друг на друга — сбрасываем только раскладку,
+            # размер и положение окна сохраняем.
+            self.settings["window_state"] = None
+            self.settings["layout_version"] = config.LAYOUT_VERSION
         geometry = self.settings.get("geometry")
         if geometry:
             try:
@@ -984,9 +997,6 @@ class MainWindow(QMainWindow):
                 self.restoreState(QByteArray.fromBase64(state.encode("ascii")))
             except Exception:  # noqa: BLE001
                 pass
-        self.resizeDocks([self.left_dock], [330], Qt.Orientation.Horizontal)
-        self.resizeDocks([self.right_dock], [410], Qt.Orientation.Horizontal)
-        self.resizeDocks([self.log_dock], [110], Qt.Orientation.Vertical)
         self.params_panel.set_params(self.settings.get("demod") or {},
                                      self.settings.get("density") or {})
         try:
@@ -996,11 +1006,21 @@ class MainWindow(QMainWindow):
         self.params_panel.set_batch_workers(preferred)
         dark = self.settings.get("theme") == "dark"
         self._apply_theme(dark)
+        # Ширину считаем после применения QSS: стиль меняет отступы и
+        # минимальный размер формы.
+        dock_width = self._params_dock_width()
+        self.right_dock.setMinimumWidth(dock_width)
+        self.resizeDocks([self.left_dock], [330], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.right_dock], [dock_width], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.log_dock], [110], Qt.Orientation.Vertical)
         log_visible = bool(self.settings.get("log_visible", True))
         self.act_log.blockSignals(True)
         self.act_log.setChecked(log_visible)
         self.act_log.blockSignals(False)
         self.log_dock.setVisible(log_visible)
+        if layout_reset:
+            self.log("Раскладка панелей обновлена — сохранённое расположение сброшено",
+                     "warn")
 
     def _save_settings(self) -> None:
         try:
@@ -1022,6 +1042,7 @@ class MainWindow(QMainWindow):
             "workers": self.params_panel.batch_workers(),
             "geometry": bytes(self.saveGeometry().toBase64()).decode("ascii"),
             "window_state": bytes(self.saveState().toBase64()).decode("ascii"),
+            "layout_version": config.LAYOUT_VERSION,
             "log_visible": self.log_dock.isVisible(),
         })
         try:
@@ -1037,7 +1058,8 @@ class MainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.right_dock)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.log_dock)
         self.resizeDocks([self.left_dock], [300], Qt.Orientation.Horizontal)
-        self.resizeDocks([self.right_dock], [380], Qt.Orientation.Horizontal)
+        self.resizeDocks([self.right_dock], [self._params_dock_width()],
+                         Qt.Orientation.Horizontal)
         self.resizeDocks([self.log_dock], [110], Qt.Orientation.Vertical)
         self.act_log.setChecked(True)
 
