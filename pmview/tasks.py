@@ -181,7 +181,7 @@ def _phase_data(result: demod.PhaseResult, meta: dict[str, Any]) -> dict[str, An
         "phase_raw": result.phase_raw,
         "amp": result.amp,
         "fs": result.fs,
-        "fc": result.fc_fine,
+        "fc": result.carrier,
         "meta": meta,
         "channel": result.channel,
         "summary": result.metrics,
@@ -222,8 +222,10 @@ def _save_phase(info: rawdata.RecordInfo, result: demod.PhaseResult,
         fig = plotting.phase_figure(data, writer.entry)
         writer.save_figure(fig, "phase.png")
         resolved = {
-            "fc": float(result.fc_fine),
+            "fc": float(result.carrier),
+            "fc_fine": float(result.fc_fine),
             "fc_coarse": float(result.fc),
+            "fc_mode": result.params.fc_mode,
             "fs": float(result.fs),
             "n": int(result.phase.size),
             "band": float(result.params.band),
@@ -258,6 +260,7 @@ def demod_one(info: rawdata.RecordInfo, params: config.DemodParams,
         progress and progress(0.2, f"Несущая по спектру: {fc / 1e6:.6f} МГц")
     else:
         fc = float(params.fc or 0.0)
+        progress and progress(0.2, f"Несущая вручную: {fc / 1e6:.6f} МГц")
     check_stop(stop)
     baseband = demod.build_baseband(
         info, fc, cache_dir,

@@ -286,7 +286,16 @@ class ResultsView(QWidget):
                 rows.append(("Нижняя граница", f"{float(params['low']):.1f} Гц"))
             if params.get("order") is not None:
                 rows.append(("Порядок фильтра", str(params["order"])))
-            if resolved.get("fc"):
+            fc_mode = params.get("fc_mode")
+            specified = params.get("fc") if fc_mode == "manual" else None
+            if specified:
+                rows.append(("Несущая (задана)",
+                             f"{float(specified) / 1e6:.6f} МГц"))
+                estimate = resolved.get("fc_fine") or resolved.get("fc")
+                if estimate and abs(float(estimate) - float(specified)) > 0.5:
+                    rows.append(("Оценка по фазе",
+                                 f"{float(estimate) / 1e6:.6f} МГц"))
+            elif resolved.get("fc"):
                 rows.append(("Несущая", f"{float(resolved['fc']) / 1e6:.6f} МГц"))
             if resolved.get("fs"):
                 rows.append(("Частота фазы", f"{float(resolved['fs']) / 1e3:.3f} кГц"))

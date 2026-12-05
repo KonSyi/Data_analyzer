@@ -95,11 +95,17 @@ class ParamsPanel(QWidget):
         self.fc_mode = QComboBox()
         self.fc_mode.addItem("авто", "auto")
         self.fc_mode.addItem("вручную", "manual")
-        self.fc_mode.setToolTip("авто — максимум спектра, уточняется по наклону фазы")
+        self.fc_mode.setToolTip(
+            "авто — максимум спектра, уточняется по наклону фазы; "
+            "вручную — заданное значение, расчёт его не меняет")
         self.fc_mode.currentIndexChanged.connect(self._fc_mode_changed)
         self.fc_spin = _spin(1.0, 5000.0, 100.0, 6, 0.1, "МГц")
         self.fc_spin.setMaximumWidth(132)
-        self.fc_spin.setToolTip("Несущая. В авторежиме берётся максимум спектра и уточняется по фазе.")
+        self.fc_spin.setToolTip(
+            "Несущая. В авторежиме берётся максимум спектра и уточняется по "
+            "фазе; в ручном режиме с заданным значением считается фаза и оно "
+            "же записывается в результат.")
+        self.fc_spin.valueChanged.connect(self._fc_value_changed)
         form.addRow("Несущая:", _hbox(self.fc_mode, self.fc_spin))
 
         self.band_spin = _spin(0.01, 2000.0, 10.0, 3, 1.0, "кГц")
@@ -272,16 +278,7 @@ class ParamsPanel(QWidget):
             self.source_label.setText("Запись не выбрана")
             return
         self._shot = info.shot
-        fs_txt = f"{info.fs / 1e9:.6f} ГГц" if info.fs else "—"
         dur = info.duration
-        dur_txt = f"{dur * 1e3:.3f} мс" if dur else "—"
-        n_txt = f"{info.n:,}".replace(",", " ") if info.n else "—"
-        fc = (preview or {}).get("fc") or info.fc
-        if fc:
-            self._set_fc_value(fc)
-            fc_txt = f"{fc / 1e6:.6f} МГц"
-        else:
-            fc_txt = "будет определена при загрузке"
         t0_ms = info.t0 * 1e3 if info.t0 else 0.0
         t1_ms = (info.t0 + dur) * 1e3 if dur else 1.0
         self._t0_ms, self._t1_ms = t0_ms, t1_ms
@@ -291,40 +288,79 @@ class ParamsPanel(QWidget):
         self.crop_end.setValue(t1_ms)
         if self.crop_all.isChecked():
             self._default_ref_window(t0_ms, t1_ms)
-        self.source_label.setText(
+        fc = float((preview or {}).get("fc") or info.fc or 0.0)
+        if fc > 0:
+            self._show_auto_carrier(fc)
+        self._refresh_source_label()
+        self._update_density_enabled()
+
+    def _refresh_source_label(self) -> None:
+        """Подпись источника: f0 — несущая, с которой идёт работа.
+
+        В авторежиме это автооценка (по спектру, после расчёта — уточнённая),
+        в ручном — введённое пользователем значение.
+        """
+        if self._info is None:
+            return
+        manual = self.fc_mode.currentData() == "manual"
+        if manual:
+            fc = float(self.fc_spin.value() * 1e6)
+        else:
+            fc = float((self._preview or {}).get("fc") or self._info.fc or 0.0)
+        self.source_label.setText(self._source_label_html(fc, manual))
+
+    def _source_label_html(self, fc: float, manual: bool) -> str:
+        info = self._info
+        if info is None:
+            return "Запись не выбрана"
+        fs_txt = f"{info.fs / 1e9:.6f} ГГц" if info.fs else "—"
+        dur = info.duration
+        dur_txt = f"{dur * 1e3:.3f} мс" if dur else "—"
+        n_txt = f"{info.n:,}".replace(",", " ") if info.n else "—"
+        t0_ms = info.t0 * 1e3 if info.t0 else 0.0
+        if fc > 0:
+            fc_txt = f"{fc / 1e6:.6f} МГц" + (" (вручную)" if manual else "")
+        else:
+            fc_txt = "будет определена при загрузке"
+        return (
             f"<b>{html.escape(info.channel or info.stem)}</b> · {html.escape(info.shot)}<br>"
             f"<span style='color:#8b95a5'>{html.escape(info.file.name)}</span><br>"
             f"f<sub>s</sub> {fs_txt} · {n_txt} отсч. · {dur_txt}<br>"
             f"t<sub>0</sub> {t0_ms:+.3f} мс · f<sub>0</sub> {fc_txt}"
         )
-        self._update_density_enabled()
 
-    def update_carrier(self, fc: float) -> None:
+    def update_carrier(self, estimate: float) -> None:
+        """Автооценка несущей, полученная расчётом (уточнённая по фазе).
+
+        В авторежиме она показывается в поле несущей и в подписи источника.
+        В ручном режиме поле и подпись остаются с заданным значением, а
+        оценка запоминается: её покажет переключение на «авто».
+        """
+        estimate = float(estimate)
         if self._preview is None:
             self._preview = {}
-        self._preview["fc"] = float(fc)
-        self._set_fc_value(float(fc))
-        if self._info is not None:
-            dur = self._info.duration
-            dur_txt = f"{dur * 1e3:.3f} мс" if dur else "—"
-            n_txt = f"{self._info.n:,}".replace(",", " ") if self._info.n else "—"
-            fs_txt = f"{self._info.fs / 1e9:.6f} ГГц" if self._info.fs else "—"
-            t0_ms = self._info.t0 * 1e3
-            self.source_label.setText(
-                f"<b>{html.escape(self._info.channel or self._info.stem)}</b> · "
-                f"{html.escape(self._info.shot)}<br>"
-                f"<span style='color:#8b95a5'>{html.escape(self._info.file.name)}</span><br>"
-                f"f<sub>s</sub> {fs_txt} · {n_txt} отсч. · {dur_txt}<br>"
-                f"t<sub>0</sub> {t0_ms:+.3f} мс · f<sub>0</sub> {fc / 1e6:.6f} МГц"
-            )
+        self._preview["fc"] = estimate
+        self._show_auto_carrier(estimate)
+        self._refresh_source_label()
 
     def set_preview(self, preview: dict[str, Any]) -> None:
         self._preview = preview
-        fc = float(preview.get("fc") or 0.0)
-        if fc:
+        if self._info is not None:
+            self.set_source(self._info, preview)
+
+    def _fc_value_changed(self) -> None:
+        """Пользователь меняет несущую вручную — обновить подпись источника."""
+        if self._loading:
+            return
+        if self.fc_mode.currentData() == "manual":
+            self._refresh_source_label()
+
+    def _show_auto_carrier(self, fc: float) -> None:
+        """Показать автооценку несущей, не трогая ручное значение."""
+        if self.fc_mode.currentData() == "manual":
+            return
+        if fc > 0:
             self._set_fc_value(fc)
-            if self._info is not None:
-                self.set_source(self._info, preview)
 
     def _set_fc_value(self, fc: float) -> None:
         self._loading = True
@@ -342,7 +378,10 @@ class ParamsPanel(QWidget):
         manual = self.fc_mode.currentData() == "manual"
         self.fc_spin.setEnabled(manual)
         if not manual and self._preview:
-            self._set_fc_value(float(self._preview.get("fc") or 0.0))
+            fc = float(self._preview.get("fc") or 0.0)
+            if fc > 0:
+                self._set_fc_value(fc)
+        self._refresh_source_label()
 
     def _crop_all_toggled(self, checked: bool) -> None:
         self.crop_start.setEnabled(not checked)
@@ -600,7 +639,7 @@ class ParamsPanel(QWidget):
             self.invert_check.setChecked(float(demod.get("sign", 1.0)) < 0)
             manual = demod.get("fc_mode") == "manual"
             self.fc_mode.setCurrentIndex(self.fc_mode.findData("manual" if manual else "auto"))
-            if demod.get("fc"):
+            if manual and demod.get("fc"):
                 self.fc_spin.setValue(float(demod["fc"]) / 1e6)
             self.lambda_a.setValue(float(density.get("lambda1_nm", 532.0)))
             self.lambda_b.setValue(float(density.get("lambda2_nm", 1550.12)))

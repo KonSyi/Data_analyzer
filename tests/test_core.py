@@ -155,6 +155,23 @@ class DemodTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             demod.demodulate(bb, config.DemodParams(band=1000.0))
 
+    def test_manual_carrier_not_replaced_by_estimate(self):
+        """В ручном режиме результат рапортует заданную несущую, а не уточнённую."""
+        fs = 200_000.0
+        t = np.arange(20_000) / fs
+        z = (0.05 * np.exp(1j * 0.2 * np.sin(2 * np.pi * 100 * t))).astype(np.complex64)
+        bb = demod.BasebandInfo(z=z, fs=fs, fc=100e6, fc_fine=100.012e6,
+                                fs_orig=2.5e9, t0=0.0, n_raw=z.size,
+                                decimation=1)
+        manual = config.DemodParams(band=1000.0, low=10.0, order=4,
+                                    oversample=8.0, fc_mode="manual", fc=100e6)
+        result = demod.demodulate(bb, manual)
+        self.assertEqual(result.carrier, 100e6)
+        self.assertAlmostEqual(result.fc_fine, 100.012e6)  # оценка сохранена
+        automatic = config.DemodParams(band=1000.0, low=10.0, order=4,
+                                       oversample=8.0)
+        self.assertAlmostEqual(demod.demodulate(bb, automatic).carrier, 100.012e6)
+
 
 class RawDataTest(unittest.TestCase):
     def _write_csv(self, path: Path, n: int = 65536) -> None:
@@ -227,6 +244,49 @@ class StoreTest(unittest.TestCase):
             self.assertTrue(st.resolve_file(loaded, "csv").exists())
             st.remove(entry["id"])
             self.assertIsNone(st.get(entry["id"]))
+
+    def _write_phase_entry(self, st: store.ResultsStore, params: dict,
+                           resolved: dict) -> dict:
+        writer = st.begin_run(kind="demod", label="C1", params=params,
+                              source="Data/C1_test.csv", channels=["C1"],
+                              shot="shot", channel="C1")
+        t = np.linspace(-0.005, 0.0014, 500)
+        phase = 0.01 * np.sin(2 * np.pi * 1000 * t)
+        writer.save_arrays("phase.npz", t=t, phase=phase, phase_raw=phase,
+                           amp=np.ones_like(t), fs=np.float64(80_000.0))
+        entry = writer.finish({}, resolved)
+        st.add(entry)
+        return entry
+
+    def test_load_phase_reports_specified_manual_carrier(self):
+        """Ручной режим: несущая результата — заданная, оценка — отдельно.
+
+        Проверяются и новые карточки (resolved.fc = заданная), и старые, где
+        в resolved.fc лежала уточнённая оценка.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            st = store.ResultsStore(Path(td) / "Results")
+            params = {"fc_mode": "manual", "fc": 40e6}
+            estimate = 40_003_966.0
+            new_entry = self._write_phase_entry(
+                st, params,
+                {"fc": 40e6, "fc_fine": estimate, "fc_coarse": 40e6,
+                 "fc_mode": "manual", "fs": 80_000.0})
+            data = st.load_phase(st.get(new_entry["id"]))
+            self.assertAlmostEqual(data["fc"], 40e6, delta=0.01)
+            self.assertAlmostEqual(data["fc_estimate"], estimate, delta=0.01)
+            old_entry = self._write_phase_entry(
+                st, params,
+                {"fc": estimate, "fc_coarse": 40e6, "fs": 80_000.0})
+            old = st.load_phase(st.get(old_entry["id"]))
+            self.assertAlmostEqual(old["fc"], 40e6, delta=0.01)
+            self.assertAlmostEqual(old["fc_estimate"], estimate, delta=0.01)
+            # авторежим: несущая результата — уточнённая оценка
+            auto_entry = self._write_phase_entry(
+                st, {"fc_mode": "auto"},
+                {"fc": estimate, "fc_fine": estimate, "fs": 80_000.0})
+            auto = st.load_phase(st.get(auto_entry["id"]))
+            self.assertAlmostEqual(auto["fc"], estimate, delta=0.01)
 
 
 if __name__ == "__main__":

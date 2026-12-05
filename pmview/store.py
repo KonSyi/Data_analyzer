@@ -314,12 +314,22 @@ class ResultsStore:
         out["entry"] = entry
         out["channel"] = entry.get("channel")
         resolved = entry.get("resolved") or {}
-        fc_value = resolved.get("fc")
-        if fc_value is None:
-            fc_value = resolved.get("fc_fine")
-        if fc_value is None:
-            fc_value = out.get("fc_fine", out.get("fc", 0.0))
-        out["fc"] = float(np.asarray(fc_value).item())
+        params = entry.get("params") or {}
+        # Несущая результата: в ручном режиме — заданное значение, в авто —
+        # уточнённая по наклону фазы оценка. Старые карточки ручного режима
+        # хранили в resolved.fc уточнённую оценку, поэтому заданную несущую
+        # берём из params.fc.
+        estimate_value = resolved.get("fc_fine")
+        if estimate_value is None:
+            estimate_value = resolved.get("fc")
+        if estimate_value is None:
+            estimate_value = out.get("fc_fine", out.get("fc", 0.0))
+        estimate = float(np.asarray(estimate_value).item())
+        fc_value = estimate
+        if params.get("fc_mode") == "manual" and params.get("fc"):
+            fc_value = float(np.asarray(params["fc"]).item())
+        out["fc"] = fc_value
+        out["fc_estimate"] = estimate
         return out
 
     def load_density(self, entry: dict[str, Any]) -> dict[str, Any]:

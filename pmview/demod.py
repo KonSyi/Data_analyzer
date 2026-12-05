@@ -63,6 +63,18 @@ class PhaseResult:
     shot: str
     metrics: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def carrier(self) -> float:
+        """Несущая, с которой получен результат.
+
+        В ручном режиме — ровно заданное пользователем значение: расчёт не
+        подменяет его уточнённой по наклону фазы оценкой. В авторежиме —
+        уточнённая оценка. Сама оценка всегда доступна в :attr:`fc_fine`.
+        """
+        if self.params.fc_mode == "manual" and self.params.fc:
+            return float(self.params.fc)
+        return float(self.fc_fine)
+
 
 def _bb_cache_path(info: rawdata.RecordInfo, fc: float, decimation: int,
                    cache_dir: Path) -> Path:

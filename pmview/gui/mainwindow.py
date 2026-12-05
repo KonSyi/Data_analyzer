@@ -582,25 +582,48 @@ class MainWindow(QMainWindow):
             busy_text=f"Демодуляция {self.current_info.file.name}…",
         )
 
+    @staticmethod
+    def _carrier_pair(entry: dict[str, Any], data: dict[str, Any]) -> tuple[float, float]:
+        """(несущая результата, автооценка несущей) для подписи и карточки.
+
+        В ручном режиме несущая результата — заданное значение, а автооценка
+        (уточнённая по наклону фазы) идёт отдельной справкой.
+        """
+        resolved = entry.get("resolved") or {}
+        reported = float(data.get("fc") or resolved.get("fc") or 0.0)
+        estimate_value = resolved.get("fc_fine")
+        if estimate_value is None:
+            estimate_value = data.get("fc_estimate")
+        if estimate_value is None:
+            estimate_value = resolved.get("fc")
+        estimate = float(estimate_value or reported or 0.0)
+        return reported, estimate
+
     def _on_demod_done(self, outcome: dict[str, Any]) -> None:
         entry = outcome.get("entry")
         data = outcome.get("data")
         if entry is None or data is None:
             return
+        reported_fc, estimate_fc = self._carrier_pair(entry, data)
         self._phase_entry_id = entry["id"]
         self.phase_view.set_result(data, entry)
         self._refresh_compare_runs()
         self.tabs.setCurrentWidget(self.phase_view)
         if self.current_info is not None:
-            self.current_info.fc = float(data.get("fc") or 0.0)
+            # в записи и превью храним именно автооценку — поле несущей в
+            # ручном режиме показывает заданное значение
+            self.current_info.fc = estimate_fc
             self.data_panel.update_record(self.current_info)
             if self.current_preview is not None:
-                self.current_preview["fc"] = float(data.get("fc") or 0.0)
-            self.params_panel.update_carrier(float(data.get("fc") or 0.0))
+                self.current_preview["fc"] = estimate_fc
+            self.params_panel.update_carrier(estimate_fc)
         self._refresh_results(select_id=entry["id"])
         self.params_panel.select_run_for_channel(entry.get("channel"), entry["id"])
         self.status_label.setText(f"Фаза сохранена: {entry['id']}")
-        self.log(f"Фаза: {entry['id']} · f0={float(data.get('fc') or 0) / 1e6:.6f} МГц · "
+        note = ""
+        if estimate_fc and abs(estimate_fc - reported_fc) > 0.5:
+            note = f" (оценка по фазе {estimate_fc / 1e6:.6f} МГц)"
+        self.log(f"Фаза: {entry['id']} · f0={reported_fc / 1e6:.6f} МГц{note} · "
                  f"{len(data.get('t', []))} отсчётов")
 
     def _batch_workers(self, records: list[rawdata.RecordInfo]) -> int:
@@ -683,7 +706,8 @@ class MainWindow(QMainWindow):
                 self.log(f"Не удалось открыть {entry['id']}: {exc}", "warn")
             else:
                 self.phase_view.set_result(data, entry)
-                self.params_panel.update_carrier(float(data.get("fc") or 0.0))
+                _, estimate_fc = self._carrier_pair(entry, data)
+                self.params_panel.update_carrier(estimate_fc)
                 self._refresh_compare_runs()
                 self.tabs.setCurrentWidget(self.phase_view)
         self._refresh_results(select_id=chosen["entry"]["id"] if chosen else None)
