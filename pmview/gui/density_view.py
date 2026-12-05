@@ -239,6 +239,7 @@ class DensityView(QWidget):
         p2 = np.asarray(data["dphi2"], dtype=float)
         summary = data.get("summary") or entry.get("summary") or {}
         params = data.get("params") or entry.get("params") or {}
+        detrend = bool(summary.get("detrend") or params.get("detrend"))
         channels = entry.get("channels") or []
         ch1 = channels[0] if channels else "A"
         ch2 = channels[1] if len(channels) > 1 else "B"
@@ -259,7 +260,10 @@ class DensityView(QWidget):
             f"Плотность электронов · {ch1} {l1:.0f} нм + {ch2} {l2:.2f} нм",
             color=fg, size="10pt")
         self.dl_plot.setTitle("Изменение длины пути (общий дрейф)", color=fg, size="10pt")
-        self.ph_plot.setTitle("Фазы каналов после привязки", color=fg, size="10pt")
+        self.ph_plot.setTitle(
+            "Фазы каналов после привязки"
+            + (" и снятия тренда" if detrend else ""),
+            color=fg, size="10pt")
         created = _short_date(entry.get("created"))
         mode_key = str(summary.get("ref_mode", params.get("ref_mode", "—")))
         mode_txt = {"window": "окно", "median": "медиана записи",
@@ -268,6 +272,7 @@ class DensityView(QWidget):
             f"<b>{ch1} + {ch2}</b> · λ {l1:.0f} / {l2:.2f} нм"
             + (f" · {created}" if created else "")
             + f" · привязка: {html.escape(mode_txt)}"
+            + (" · тренд по окну" if detrend else "")
         )
         self.badge.setText("старый файл" if entry.get("legacy") else "результат")
         self.badge.setObjectName("badge" if entry.get("legacy") else "badgeAccent")

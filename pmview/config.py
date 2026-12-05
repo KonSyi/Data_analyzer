@@ -17,7 +17,7 @@ README_PATH = ROOT_DIR / "README.md"
 
 APP_NAME = "PMViewer"
 APP_TITLE = "PMViewer — просмотр и обработка сигналов с фазовой модуляцией"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 # Соответствие каналов и длин волн зондирования (можно менять в интерфейсе).
 CHANNEL_WAVELENGTHS_NM: dict[str, float] = {
@@ -92,6 +92,7 @@ class DensityParams:
     ref_mode: str = "window"        # "window" | "median" | "none"
     ref_start: float | None = None  # с (абсолютное время)
     ref_end: float | None = None
+    detrend: bool = False           # снимать линейный тренд, найденный в опорном окне
     smooth: int = 0                 # сглаживание Ne/dL, отсчётов (0 — выключено)
     sign1: float = 1.0
     sign2: float = 1.0
@@ -110,6 +111,8 @@ class DensityParams:
                 raise ValueError("Укажите окно привязки фазы.")
             if self.ref_end <= self.ref_start:
                 raise ValueError("Конец окна привязки должен быть правее начала.")
+        if self.detrend and self.ref_mode != "window":
+            raise ValueError("Снимать тренд можно только по опорному окну.")
         if self.smooth < 0:
             raise ValueError("Сглаживание не может быть отрицательным.")
         if self.sign1 not in (-1.0, 1.0) or self.sign2 not in (-1.0, 1.0):

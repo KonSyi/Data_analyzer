@@ -129,6 +129,7 @@ def density_figure(data: dict[str, Any], entry: dict[str, Any]) -> Figure:
     p2 = np.asarray(data["dphi2"], dtype=float)
     summary = data.get("summary") or entry.get("summary") or {}
     params = data.get("params") or {}
+    detrend = bool(summary.get("detrend") or params.get("detrend"))
     l1 = float(data.get("lambda1") or 0.0) * 1e9
     l2 = float(data.get("lambda2") or 0.0) * 1e9
     channels = entry.get("channels") or []
@@ -143,7 +144,8 @@ def density_figure(data: dict[str, Any], entry: dict[str, Any]) -> Figure:
     ax.set_title(f"Плотность электронов · {ch1} {l1:.0f} нм + {ch2} {l2:.2f} нм")
     ax.text(0.01, 0.97,
             f"среднее {np.mean(ne) * 1e-17:+.3f}\nСКО {np.std(ne) * 1e-17:.3f}\n"
-            f"размах {np.ptp(ne) * 1e-17:.2f}",
+            f"размах {np.ptp(ne) * 1e-17:.2f}"
+            + ("\nтренд по окну снят" if detrend else ""),
             transform=ax.transAxes, va="top", fontsize=8,
             bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#cbd5e1", alpha=0.9))
 
@@ -161,7 +163,8 @@ def density_figure(data: dict[str, Any], entry: dict[str, Any]) -> Figure:
     ax.axhline(0, color="k", lw=0.5, alpha=0.4)
     ax.set_xlabel("Время, мс")
     ax.set_ylabel("Фаза, рад")
-    ax.set_title("Фазы каналов после привязки")
+    ax.set_title("Фазы каналов после привязки"
+                 + (" и снятия тренда" if detrend else ""))
     ax.legend(loc="upper right")
 
     ref_start = summary.get("ref_start")

@@ -77,18 +77,31 @@ def common_grid(t1, p1, t2, p2, fs_hint: float | None = None):
     return t, a, b, fs
 
 
-def _reference_offset(t, p, params: config.DensityParams) -> float:
+def _reference_fit(t: np.ndarray, p: np.ndarray,
+                   params: config.DensityParams) -> tuple[float, float, float]:
+    """Постоянная и линейный тренд фазы по опорному окну.
+
+    Возвращает ``(offset, slope, t_ref)``; фаза исправляется как
+    ``p - offset - slope * (t - t_ref)``. Если тренд выключен, наклон равен
+    нулю, а offset — среднее фазы в окне (или медиана записи). Тренд
+    оценивается по участку без плазмы и вычитается из всей записи, поэтому
+    Ne и dL не накапливают медленный уход фазы от неточной несущей.
+    """
     mode = params.ref_mode
     if mode == "none":
-        return 0.0
+        return 0.0, 0.0, 0.0
     if mode == "median":
-        return float(np.median(p))
+        return float(np.median(p)), 0.0, 0.0
     mask = (t >= float(params.ref_start)) & (t <= float(params.ref_end))
     if int(np.count_nonzero(mask)) < 3:
         raise ValueError(
             "в окне привязки меньше трёх отсчётов — выберите окно шире"
         )
-    return float(np.mean(p[mask]))
+    t_ref = float(np.mean(t[mask]))
+    if not params.detrend:
+        return float(np.mean(p[mask])), 0.0, t_ref
+    slope, offset = np.polyfit(t[mask] - t_ref, p[mask], 1)
+    return float(offset), float(slope), t_ref
 
 
 def _smooth(values: np.ndarray, window: int) -> np.ndarray:
@@ -116,10 +129,12 @@ def compute(d1: dict[str, Any], d2: dict[str, Any],
         fs_hint = float(min(fs1, fs2))
     t, p1, p2, fs = common_grid(t1, p1, t2, p2, fs_hint)
 
-    ref1 = _reference_offset(t, p1, params)
-    ref2 = _reference_offset(t, p2, params)
-    p1 = (p1 - ref1) * float(params.gain1) * float(params.sign1)
-    p2 = (p2 - ref2) * float(params.gain2) * float(params.sign2)
+    ref1, slope1, t_ref1 = _reference_fit(t, p1, params)
+    ref2, slope2, t_ref2 = _reference_fit(t, p2, params)
+    p1 = ((p1 - ref1 - slope1 * (t - t_ref1))
+          * float(params.gain1) * float(params.sign1))
+    p2 = ((p2 - ref2 - slope2 * (t - t_ref2))
+          * float(params.gain2) * float(params.sign2))
 
     lambda1 = float(params.lambda1_nm) * 1e-9
     lambda2 = float(params.lambda2_nm) * 1e-9
@@ -162,6 +177,10 @@ def compute(d1: dict[str, Any], d2: dict[str, Any],
         "ref_mode": params.ref_mode,
         "ref_start": params.ref_start,
         "ref_end": params.ref_end,
+        "detrend": bool(params.detrend),
+        "ref_slope1": float(slope1),
+        "ref_slope2": float(slope2),
+        "ref_center": float(t_ref1),
         "smooth": int(params.smooth),
         "gain1": float(params.gain1),
         "gain2": float(params.gain2),

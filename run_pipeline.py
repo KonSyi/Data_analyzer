@@ -164,13 +164,14 @@ def cmd_density(args) -> int:
         ref_mode=args.ref_mode,
         ref_start=ref_start,
         ref_end=ref_end,
+        detrend=bool(args.detrend),
         smooth=int(args.smooth),
         sign1=-1.0 if args.invert1 else 1.0,
         sign2=-1.0 if args.invert2 else 1.0,
         gain1=float(args.gain1),
         gain2=float(args.gain2),
     )
-    if ref_start is None:
+    if ref_start is None and params.ref_mode == "window":
         d1 = st.load_phase(a)
         d2 = st.load_phase(b)
         start = max(float(d1["t"][0]), float(d2["t"][0]))
@@ -262,6 +263,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="опорное окно, мс")
     sp.add_argument("--ref-mode", choices=["window", "median", "none"],
                     default="window")
+    sp.add_argument("--detrend", action="store_true",
+                    help="снять линейный тренд по опорному окну")
     sp.add_argument("--smooth", type=int, default=0)
     sp.add_argument("--gain1", type=float, default=1.0)
     sp.add_argument("--gain2", type=float, default=1.0)

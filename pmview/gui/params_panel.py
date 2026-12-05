@@ -197,7 +197,9 @@ class ParamsPanel(QWidget):
         self.ref_end.setMaximumWidth(110)
         self.ref_btn = QPushButton("из выделения")
         self.ref_btn.clicked.connect(self.refFromSelectionRequested)
-        self.ref_mode.setToolTip("Как обнулить фазы перед расчётом: по участку без плазмы, по медиане или никак.")
+        self.ref_mode.setToolTip(
+            "Как обнулить фазы перед расчётом: по участку без плазмы, по медиане "
+            "или никак. Снятие тренда доступно только для режима «среднее в окне».")
         self.ref_start.valueChanged.connect(self._ref_spin_changed)
         self.ref_end.valueChanged.connect(self._ref_spin_changed)
         self.lambda_a.valueChanged.connect(self._update_density_enabled)
@@ -205,6 +207,14 @@ class ParamsPanel(QWidget):
         dform.addRow("Привязка:", self.ref_mode)
         dform.addRow("Окно:", _hbox(self.ref_start, QLabel("…"), self.ref_end))
         dform.addRow("", self.ref_btn)
+
+        self.ref_detrend = QCheckBox("убрать тренд по окну")
+        self.ref_detrend.setToolTip(
+            "Вычитать из фаз линейный тренд, оценённый по опорному окну: "
+            "базовая линия Ne и dL на участке без плазмы становится "
+            "горизонтальной."
+        )
+        dform.addRow("", self.ref_detrend)
 
         self.smooth_spin = QSpinBox()
         self.smooth_spin.setRange(0, 501)
@@ -343,6 +353,7 @@ class ParamsPanel(QWidget):
         self.ref_start.setEnabled(window)
         self.ref_end.setEnabled(window)
         self.ref_btn.setEnabled(window)
+        self.ref_detrend.setEnabled(window)
         if window and not self._loading:
             try:
                 start, end = self.ref_window_seconds()
@@ -568,6 +579,7 @@ class ParamsPanel(QWidget):
             ref_mode=mode,
             ref_start=start,
             ref_end=end,
+            detrend=bool(self.ref_detrend.isChecked()) and mode == "window",
             smooth=int(self.smooth_spin.value()),
             sign1=-1.0 if self.sign_a.isChecked() else 1.0,
             sign2=-1.0 if self.sign_b.isChecked() else 1.0,
@@ -597,6 +609,7 @@ class ParamsPanel(QWidget):
             if density.get("ref_start") is not None and density.get("ref_end") is not None:
                 self.ref_start.setValue(float(density["ref_start"]) * 1e3)
                 self.ref_end.setValue(float(density["ref_end"]) * 1e3)
+            self.ref_detrend.setChecked(bool(density.get("detrend", False)))
             self.smooth_spin.setValue(int(density.get("smooth", 0)))
             self.gain_a.setValue(float(density.get("gain1", 1.0)))
             self.gain_b.setValue(float(density.get("gain2", 1.0)))
@@ -617,6 +630,7 @@ class ParamsPanel(QWidget):
                        self.workers_spin,
                        self.combo_a, self.combo_b, self.lambda_a, self.lambda_b,
                        self.ref_mode, self.ref_start, self.ref_end, self.ref_btn,
+                       self.ref_detrend,
                        self.smooth_spin, self.sign_a, self.sign_b,
                        self.gain_a, self.gain_b, self.btn_density):
             widget.setEnabled(enabled)

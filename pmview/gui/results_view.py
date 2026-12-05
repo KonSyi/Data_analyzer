@@ -305,6 +305,9 @@ class ResultsView(QWidget):
             if params.get("ref_start") is not None:
                 rows.append(("Окно привязки",
                              f"{float(params['ref_start']) * 1e3:+.3f}…{float(params['ref_end']) * 1e3:+.3f} мс"))
+            if "detrend" in params:
+                rows.append(("Тренд",
+                             "по опорному окну" if params.get("detrend") else "не снимался"))
             if summary.get("ne_std") is not None:
                 rows.append(("Ne СКО", f"{float(summary['ne_std']) * 1e-17:.3f}·10^17 м^-2"))
             if summary.get("dl_std") is not None:

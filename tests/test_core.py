@@ -74,6 +74,54 @@ class DensityFormulaTest(unittest.TestCase):
         self.assertAlmostEqual(fs, 8_000.0, places=6)
         np.testing.assert_allclose(a, np.sin(2 * np.pi * 10 * t), atol=1e-2)
 
+    def test_window_detrend_removes_reference_line(self):
+        """Линейный дрейф, найденный в окне без плазмы, снимается со всей записи."""
+        t = np.arange(4000) / 20_000.0
+        start, end = 0.02, 0.06
+        ne = 2e17 * np.exp(-0.5 * ((t - 0.16) / 0.008) ** 2)
+        dl = 3e-9 * np.exp(-0.5 * ((t - 0.15) / 0.010) ** 2)
+        l1, l2 = 532.0e-9, 1550.12e-9
+        from pmview.density import R_E
+        drift1 = 0.35 + 420.0 * t
+        drift2 = -0.15 + 260.0 * t
+        phi1 = -R_E * l1 * ne + 2 * np.pi * dl / l1 + drift1
+        phi2 = -R_E * l2 * ne + 2 * np.pi * dl / l2 + drift2
+
+        def run(detrend: bool):
+            params = config.DensityParams(
+                ref_mode="window", ref_start=start, ref_end=end,
+                detrend=detrend, lambda1_nm=532.0, lambda2_nm=1550.12)
+            return density.compute(
+                {"t": t, "phase": phi1, "fs": 20_000.0},
+                {"t": t, "phase": phi2, "fs": 20_000.0},
+                params,
+            )
+
+        result = run(True)
+        self.assertTrue(result.summary["detrend"])
+        self.assertAlmostEqual(result.summary["ref_slope1"], 420.0, delta=1e-6)
+        self.assertAlmostEqual(result.summary["ref_slope2"], 260.0, delta=1e-6)
+        np.testing.assert_allclose(
+            result.Ne, np.interp(result.t, t, ne), rtol=1e-9, atol=5e7)
+        np.testing.assert_allclose(
+            result.dL, np.interp(result.t, t, dl), rtol=1e-9, atol=1e-18)
+        mask = (result.t >= start) & (result.t <= end)
+        self.assertGreater(int(np.count_nonzero(mask)), 100)
+        np.testing.assert_allclose(result.Ne[mask], 0.0, atol=5e7)
+        np.testing.assert_allclose(result.dL[mask], 0.0, atol=1e-18)
+
+        plain = run(False)
+        slope = np.polyfit(result.t[mask], plain.Ne[mask], 1)[0]
+        self.assertGreater(abs(slope), 1e15)
+
+    def test_detrend_needs_reference_window(self):
+        with self.assertRaises(ValueError):
+            config.DensityParams(ref_mode="median", detrend=True).validate()
+        with self.assertRaises(ValueError):
+            config.DensityParams(ref_mode="none", detrend=True).validate()
+        config.DensityParams(ref_mode="window", ref_start=0.0, ref_end=0.1,
+                             detrend=True).validate()
+
 
 class DemodTest(unittest.TestCase):
     def test_phase_recovery(self):
